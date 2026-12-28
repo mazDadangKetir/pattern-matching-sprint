@@ -100,9 +100,11 @@ def count_all(patterns, text):
     # --- One pass over the text -----------------------------------------
     visits = [0] * (states * 26)
     state = 0
+    goto_local = goto
+    visits_local = visits
     for letter in text.translate(TO_INDEX):
-        state = goto[state + letter]
-        visits[state] += 1
+        state = goto_local[state + letter]
+        visits_local[state] += 1
 
     # --- Propagate visits along failure links, deepest first ------------
     for state in reversed(order):
