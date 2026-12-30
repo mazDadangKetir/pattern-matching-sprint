@@ -1,42 +1,19 @@
 """Count every (possibly overlapping) occurrence of each pattern in a text.
 
-Input file format:
-    line 1: N, the number of patterns
-    next N lines: one pattern per line (1..20 lowercase letters)
-    last line: the text (up to 2,000,000 lowercase letters)
-
-Output: N lines, the occurrence count of each pattern, in input order.
-Duplicate patterns each get their own line with the same count.
-
-Method: Aho-Corasick. All distinct patterns are compiled into one
-automaton with a full transition table (one flat list, 26 entries per
-state, values pre-multiplied by 26 so the scan is a single indexed
-lookup per letter). The text is walked once, counting how often each
-state is visited; afterwards visit counts are propagated along failure
-links in reverse BFS order, so a pattern's terminal state ends up
-holding exactly the number of (overlapping) occurrences of that
-pattern, including occurrences where it appears as a suffix of a
-longer match.
-
-For a handful of distinct patterns the automaton is not worth
-building: each pattern is counted directly with bytes.count /
-bytes.find, which scan in C. A pattern with no proper border cannot
-overlap itself, so bytes.count alone is exact for it.
+Optimised Aho-Corasick: the transition table is only as wide as the
+alphabet actually used by the patterns (plus one column for other
+letters when the text contains them), which keeps the table and the
+visit counts cache-friendly. For at most 100 distinct patterns whose
+expected match count is low, direct C scans (bytes.count/find) win.
 """
 
 import os
-from collections import deque
-
-LOWER = b"abcdefghijklmnopqrstuvwxyz"
-TO_INDEX = bytes.maketrans(LOWER, bytes(range(26)))
 
 
 def count_one(pattern, text):
-    """Overlapping occurrences of a single pattern, counted in C scans."""
     plain = text.count(pattern)
     if plain == 0:
         return 0
-    # A self-overlap needs a proper border (prefix == suffix).
     for border in range(len(pattern) - 1, 0, -1):
         if pattern[:border] == pattern[-border:]:
             break
@@ -51,17 +28,28 @@ def count_one(pattern, text):
 
 
 def count_all(patterns, text):
-    """Occurrence count per distinct pattern, as a dict."""
-    if len(patterns) <= 70:
-        return {p: count_one(p, text) for p in patterns}
+    if len(patterns) <= 100:
+        k = len(set(b"".join(patterns))) or 1
+        expected = sum(len(text) / (k ** len(p)) for p in patterns)
+        if expected < 5000:
+            return {p: count_one(p, text) for p in patterns}
 
-    # --- Build the trie -------------------------------------------------
-    children = [{}]          # state -> {letter index: next state}
-    terminal = {}            # pattern -> its terminal state
-    for pattern in patterns:
+    joined = b"\x00".join(patterns)
+    letters = sorted(set(joined) - {0})
+    k = len(letters)
+    tab = bytearray([k] * 256)
+    for i, c in enumerate(letters):
+        tab[c] = i
+    table = bytes(tab)
+    translated = joined.translate(table).split(bytes([k]))
+    txt = text.translate(table)
+    width = k + 1 if k in txt else k
+
+    children = [{}]
+    terminal = {}
+    for pattern in translated:
         state = 0
-        for byte in pattern:
-            letter = byte - 97
+        for letter in pattern:
             nxt = children[state].get(letter)
             if nxt is None:
                 nxt = len(children)
@@ -72,60 +60,48 @@ def count_all(patterns, text):
 
     states = len(children)
     fail = [0] * states
-
-    # --- Full transition table + failure links (BFS) --------------------
-    # goto[state * 26 + letter] = next_state * 26
-    goto = [0] * (states * 26)
+    goto = [0] * (states * width)
     order = []
-    queue = deque()
-    for letter in range(26):
+    queue = []
+    for letter in range(width):
         state = children[0].get(letter, 0)
-        goto[letter] = state * 26
+        goto[letter] = state * width
         if state:
             queue.append(state)
             order.append(state)
-    while queue:
-        state = queue.popleft()
-        base = state * 26
-        fail_base = fail[state] * 26
-        # Inherit every transition of the failure state, then override
-        # with this state's own children. Slice assignment copies in C.
-        goto[base:base + 26] = goto[fail_base:fail_base + 26]
+    qi = 0
+    while qi < len(queue):
+        state = queue[qi]
+        qi += 1
+        base = state * width
+        fail_base = fail[state] * width
+        goto[base:base + width] = goto[fail_base:fail_base + width]
         for letter, nxt in children[state].items():
-            goto[base + letter] = nxt * 26
-            fail[nxt] = goto[fail_base + letter] // 26
+            goto[base + letter] = nxt * width
+            fail[nxt] = goto[fail_base + letter] // width
             queue.append(nxt)
             order.append(nxt)
 
-    # --- One pass over the text -----------------------------------------
-    visits = [0] * (states * 26)
+    visits = [0] * (states * width)
     state = 0
-    goto_local = goto
-    visits_local = visits
-    for letter in text.translate(TO_INDEX):
-        state = goto_local[state + letter]
-        visits_local[state] += 1
-
-    # --- Propagate visits along failure links, deepest first ------------
+    g = goto
+    v = visits
+    for letter in txt:
+        state = g[state + letter]
+        v[state] += 1
     for state in reversed(order):
-        visits[fail[state] * 26] += visits[state * 26]
-
-    return {p: visits[terminal[p] * 26] for p in patterns}
+        v[fail[state] * width] += v[state * width]
+    return {p: v[terminal[t] * width] for p, t in zip(patterns, translated)}
 
 
 def solve(data):
-    lines = data.split(b"\n")
-    n = int(lines[0])
-    patterns = [line.strip() for line in lines[1:1 + n]]
-    text = b"".join(line.strip() for line in lines[1 + n:])
+    tokens = data.split()
+    n = int(tokens[0])
+    patterns = tokens[1:1 + n]
+    text = tokens[1 + n] if len(tokens) > 1 + n else b""
     distinct = list(dict.fromkeys(patterns))
-    # The automaton assumes lowercase letters; anything else (which the
-    # brief does not produce) falls back to direct counting.
-    if text.strip(LOWER) or b"".join(distinct).strip(LOWER):
-        counts = {p: count_one(p, text) for p in distinct}
-    else:
-        counts = count_all(distinct, text)
-    return b"\n".join(str(counts[p]).encode() for p in patterns) + b"\n"
+    counts = count_all(distinct, text)
+    return ("\n".join(str(counts[p]) for p in patterns) + "\n").encode()
 
 
 def main():
