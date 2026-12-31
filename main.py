@@ -1,10 +1,14 @@
 """Count every (possibly overlapping) occurrence of each pattern in a text.
 
-Optimised Aho-Corasick: the transition table is only as wide as the
-alphabet actually used by the patterns (plus one column for other
-letters when the text contains them), which keeps the table and the
-visit counts cache-friendly. For at most 100 distinct patterns whose
-expected match count is low, direct C scans (bytes.count/find) win.
+Adaptive engine:
+- Few patterns: direct C scans (bytes.count), with a regex lookahead
+  count for heavily self-overlapping patterns.
+- Short text with many patterns: substring frequencies per pattern
+  length, counted in C via collections.Counter over slices.
+- Otherwise Aho-Corasick whose transition table is only as wide as
+  the alphabet actually used by the patterns (plus one column for
+  other letters when the text contains them), with fail links
+  stored as row bases so propagation needs no division.
 """
 
 import os
@@ -19,6 +23,9 @@ def count_one(pattern, text):
             break
     else:
         return plain
+    if plain > 20000:
+        import re
+        return len(re.findall(b"(?=" + re.escape(pattern) + b")", text))
     total = 0
     pos = text.find(pattern)
     while pos != -1:
@@ -27,13 +34,30 @@ def count_one(pattern, text):
     return total
 
 
-def count_all(patterns, text):
-    if len(patterns) <= 100:
-        k = len(set(b"".join(patterns))) or 1
-        expected = sum(len(text) / (k ** len(p)) for p in patterns)
-        if expected < 5000:
-            return {p: count_one(p, text) for p in patterns}
+def count_subfreq(patterns, text):
+    from collections import Counter
+    by_length = {}
+    for pattern in patterns:
+        by_length.setdefault(len(pattern), []).append(pattern)
+    counts = {}
+    n = len(text)
+    for length, group in by_length.items():
+        if length > n:
+            for pattern in group:
+                counts[pattern] = 0
+        elif length == 1:
+            freq = Counter(text)
+            for pattern in group:
+                counts[pattern] = freq[pattern[0]]
+        else:
+            freq = Counter([text[i:i + length]
+                            for i in range(n - length + 1)])
+            for pattern in group:
+                counts[pattern] = freq[pattern]
+    return counts
 
+
+def count_ac(patterns, text):
     joined = b"\x00".join(patterns)
     letters = sorted(set(joined) - {0})
     k = len(letters)
@@ -46,7 +70,8 @@ def count_all(patterns, text):
     width = k + 1 if k in txt else k
 
     children = [{}]
-    terminal = {}
+    terminal = []
+    append_child = children.append
     for pattern in translated:
         state = 0
         for letter in pattern:
@@ -54,44 +79,55 @@ def count_all(patterns, text):
             if nxt is None:
                 nxt = len(children)
                 children[state][letter] = nxt
-                children.append({})
+                append_child({})
             state = nxt
-        terminal[pattern] = state
+        terminal.append(state)
 
     states = len(children)
-    fail = [0] * states
+    fail_base = [0] * states
     goto = [0] * (states * width)
-    order = []
     queue = []
+    append_queue = queue.append
+    root = children[0]
     for letter in range(width):
-        state = children[0].get(letter, 0)
+        state = root.get(letter, 0)
         goto[letter] = state * width
         if state:
-            queue.append(state)
-            order.append(state)
+            append_queue(state)
     qi = 0
     while qi < len(queue):
         state = queue[qi]
         qi += 1
         base = state * width
-        fail_base = fail[state] * width
-        goto[base:base + width] = goto[fail_base:fail_base + width]
+        fb = fail_base[state]
+        goto[base:base + width] = goto[fb:fb + width]
         for letter, nxt in children[state].items():
             goto[base + letter] = nxt * width
-            fail[nxt] = goto[fail_base + letter] // width
-            queue.append(nxt)
-            order.append(nxt)
+            fail_base[nxt] = goto[fb + letter]
+            append_queue(nxt)
 
     visits = [0] * (states * width)
     state = 0
     g = goto
     v = visits
     for letter in txt:
-        state = g[state + letter]
-        v[state] += 1
-    for state in reversed(order):
-        v[fail[state] * width] += v[state * width]
-    return {p: v[terminal[t] * width] for p, t in zip(patterns, translated)}
+        v[state := g[state + letter]] += 1
+    for state in reversed(queue):
+        v[fail_base[state]] += v[state * width]
+    return {p: v[t * width] for p, t in zip(patterns, terminal)}
+
+
+def count_all(patterns, text):
+    n = len(patterns)
+    if n <= 100:
+        k = len(set(b"".join(patterns))) or 1
+        expected = sum(len(text) / (k ** len(p)) for p in patterns)
+        if expected < 5000 or n <= 2:
+            return {p: count_one(p, text) for p in patterns}
+    lengths = {len(p) for p in patterns}
+    if len(text) * len(lengths) < 4 * sum(len(p) for p in patterns):
+        return count_subfreq(patterns, text)
+    return count_ac(patterns, text)
 
 
 def solve(data):
@@ -101,7 +137,8 @@ def solve(data):
     text = tokens[1 + n] if len(tokens) > 1 + n else b""
     distinct = list(dict.fromkeys(patterns))
     counts = count_all(distinct, text)
-    return ("\n".join(str(counts[p]) for p in patterns) + "\n").encode()
+    return ("\n".join(map(str, map(counts.__getitem__, patterns)))
+            + "\n").encode()
 
 
 def main():
